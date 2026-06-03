@@ -188,9 +188,13 @@ impl ExternalAgentEntry {
     }
 }
 
+pub const TERMINAL_LAUNCHER_SOCKET_ENV: &str = "ZED_TERMINAL_CONTROL_SOCKET";
+pub const TERMINAL_LAUNCHER_WORKSPACE_ENV: &str = "ZED_TERMINAL_CONTROL_WORKSPACE";
+
 pub struct AgentServerStore {
     state: AgentServerStoreState,
     pub external_agents: HashMap<AgentId, ExternalAgentEntry>,
+    terminal_launcher_env: HashMap<String, String>,
 }
 
 pub struct AgentServersUpdated;
@@ -628,6 +632,24 @@ impl AgentServerStore {
         cx.emit(AgentServersUpdated);
     }
 
+    pub fn set_terminal_launcher_env(&mut self, env: HashMap<String, String>) {
+        self.terminal_launcher_env = env;
+    }
+
+    pub fn clear_terminal_launcher_env_for_workspace(&mut self, workspace_token: &str) {
+        if self
+            .terminal_launcher_env
+            .get(TERMINAL_LAUNCHER_WORKSPACE_ENV)
+            .is_some_and(|current_token| current_token == workspace_token)
+        {
+            self.terminal_launcher_env.clear();
+        }
+    }
+
+    pub fn terminal_launcher_env(&self) -> HashMap<String, String> {
+        self.terminal_launcher_env.clone()
+    }
+
     pub fn node_runtime(&self) -> Option<NodeRuntime> {
         match &self.state {
             AgentServerStoreState::Local { node_runtime, .. } => Some(node_runtime.clone()),
@@ -662,6 +684,7 @@ impl AgentServerStore {
                 _subscriptions: subscriptions,
             },
             external_agents: HashMap::default(),
+            terminal_launcher_env: HashMap::default(),
         };
         if let Some(_events) = extension::ExtensionEvents::try_global(cx) {}
         this.agent_servers_settings_changed(cx);
@@ -680,6 +703,7 @@ impl AgentServerStore {
                 worktree_store,
             },
             external_agents: HashMap::default(),
+            terminal_launcher_env: HashMap::default(),
         }
     }
 
@@ -687,6 +711,7 @@ impl AgentServerStore {
         Self {
             state: AgentServerStoreState::Collab,
             external_agents: HashMap::default(),
+            terminal_launcher_env: HashMap::default(),
         }
     }
 
@@ -767,6 +792,10 @@ impl AgentServerStore {
                     bail!("unexpected GetAgentServerCommand request in a non-local project");
                 };
                 let no_browser = this.no_browser();
+                let mut extra_env = this.terminal_launcher_env();
+                if no_browser {
+                    extra_env.insert("NO_BROWSER".to_owned(), "1".to_owned());
+                }
                 let agent = this
                     .external_agents
                     .get_mut(&*envelope.payload.name)
@@ -798,10 +827,6 @@ impl AgentServerStore {
                             .detach_and_log_err(cx);
                             new_version_available_tx
                         });
-                let mut extra_env = HashMap::default();
-                if no_browser {
-                    extra_env.insert("NO_BROWSER".to_owned(), "1".to_owned());
-                }
                 if let Some(new_version_available_tx) = new_version_available_tx {
                     agent.set_new_version_available_tx(new_version_available_tx);
                 }
@@ -2026,6 +2051,61 @@ mod tests {
                 )
             })
         })
+    }
+
+    fn terminal_launcher_env(workspace_token: &str) -> HashMap<String, String> {
+        HashMap::from_iter([
+            (
+                TERMINAL_LAUNCHER_SOCKET_ENV.to_string(),
+                "/tmp/zed-tl.sock".to_string(),
+            ),
+            (
+                TERMINAL_LAUNCHER_WORKSPACE_ENV.to_string(),
+                workspace_token.to_string(),
+            ),
+        ])
+    }
+
+    #[gpui::test]
+    fn stores_terminal_launcher_environment(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        let store = create_agent_server_store(cx);
+        let env = terminal_launcher_env("workspace-token");
+
+        store.update(cx, |store, _| {
+            store.set_terminal_launcher_env(env.clone());
+        });
+
+        assert_eq!(
+            store.read_with(cx, |store, _| store.terminal_launcher_env()),
+            env
+        );
+    }
+
+    #[gpui::test]
+    fn clears_terminal_launcher_environment_by_workspace_token(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        let store = create_agent_server_store(cx);
+        let env = terminal_launcher_env("workspace-a");
+
+        store.update(cx, |store, _| {
+            store.set_terminal_launcher_env(env.clone());
+            store.clear_terminal_launcher_env_for_workspace("workspace-b");
+        });
+        assert_eq!(
+            store.read_with(cx, |store, _| store.terminal_launcher_env()),
+            env,
+            "cleanup for one workspace must not clear another workspace registration",
+        );
+
+        store.update(cx, |store, _| {
+            store.clear_terminal_launcher_env_for_workspace("workspace-a")
+        });
+        assert!(
+            store
+                .read_with(cx, |store, _| store.terminal_launcher_env())
+                .is_empty()
+        );
     }
 
     #[test]

@@ -325,7 +325,8 @@ impl AgentServer for CustomAgentServer {
             }
         }
 
-        let mut extra_env = load_proxy_env(cx);
+        let mut extra_env = delegate.store.read(cx).terminal_launcher_env();
+        extra_env.extend(load_proxy_env(cx));
         if delegate.store.read(cx).no_browser() {
             extra_env.insert("NO_BROWSER".to_owned(), "1".to_owned());
         }

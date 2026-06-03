@@ -1698,12 +1698,14 @@ impl AgentConnection for AcpConnection {
                 Some(cx.spawn(async move |cx| {
                     let command = store
                         .update(cx, |store, cx| {
+                            let mut extra_env = store.terminal_launcher_env();
+                            extra_env.extend(HashMap::from_iter(terminal.env.clone()));
                             let agent = store
                                 .get_external_agent(&agent_id)
                                 .context("Agent server not found")?;
                             anyhow::Ok(agent.get_command(
                                 terminal.args.clone(),
-                                HashMap::from_iter(terminal.env.clone()),
+                                extra_env,
                                 &mut cx.to_async(),
                             ))
                         })?

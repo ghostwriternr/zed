@@ -5,6 +5,7 @@ use crate::{
     persistence::{
         SerializedItems, SerializedTerminalPanel, deserialize_terminal_panel, serialize_pane_group,
     },
+    terminal_launcher::{self, TerminalLaunchRequest},
 };
 use breadcrumbs::Breadcrumbs;
 use collections::HashMap;
@@ -16,7 +17,10 @@ use gpui::{
     WeakEntity, Window, actions,
 };
 use itertools::Itertools;
-use project::{Fs, Project};
+use project::{
+    Fs, Project,
+    agent_server_store::{TERMINAL_LAUNCHER_SOCKET_ENV, TERMINAL_LAUNCHER_WORKSPACE_ENV},
+};
 
 use settings::{Settings, TerminalDockPosition};
 use task::{RevealStrategy, RevealTarget, Shell, ShellBuilder, SpawnInTerminal, TaskId};
@@ -53,6 +57,8 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    terminal_launcher::init(cx);
+
     cx.observe_new(
         |workspace: &mut Workspace, _window, _: &mut Context<Workspace>| {
             workspace.register_action(TerminalPanel::new_terminal);
@@ -85,6 +91,7 @@ pub struct TerminalPanel {
     assistant_enabled: bool,
     assistant_tab_bar_button: Option<AnyView>,
     active: bool,
+    terminal_control_workspace_token: String,
 }
 
 impl TerminalPanel {
@@ -92,6 +99,21 @@ impl TerminalPanel {
         let project = workspace.project();
         let pane = new_terminal_pane(workspace.weak_handle(), project.clone(), false, window, cx);
         let center = PaneGroup::new(pane.clone());
+        let terminal_control_workspace_token = terminal_launcher::new_workspace_token();
+        let release_token = terminal_control_workspace_token.clone();
+        let project = project.downgrade();
+        cx.on_release(move |_, cx| {
+            terminal_launcher::unregister_workspace(&release_token, cx);
+            if let Some(project) = project.upgrade() {
+                project.update(cx, |project, cx| {
+                    project.agent_server_store().update(cx, |store, _| {
+                        store.clear_terminal_launcher_env_for_workspace(&release_token)
+                    });
+                });
+            }
+        })
+        .detach();
+
         let terminal_panel = Self {
             center,
             active_pane: pane,
@@ -103,6 +125,7 @@ impl TerminalPanel {
             assistant_enabled: false,
             assistant_tab_bar_button: None,
             active: false,
+            terminal_control_workspace_token,
         };
         terminal_panel.apply_tab_bar_buttons(&terminal_panel.active_pane, cx);
         terminal_panel
@@ -292,6 +315,16 @@ impl TerminalPanel {
             workspace.update(&mut cx, |workspace, _| {
                 workspace.set_terminal_provider(TerminalProvider(terminal_panel.clone()))
             });
+            workspace
+                .update_in(&mut cx, |workspace, window, cx| {
+                    register_terminal_control_workspace(
+                        terminal_panel.clone(),
+                        workspace,
+                        window,
+                        cx,
+                    );
+                })
+                .log_err();
         }
 
         // Since panels/docks are loaded outside from the workspace, we cleanup here, instead of through the workspace.
@@ -541,6 +574,16 @@ impl TerminalPanel {
                 }
             })
             .detach_and_log_err(cx);
+    }
+
+    pub fn spawn_terminal_launch_request(
+        &mut self,
+        request: TerminalLaunchRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WeakEntity<Terminal>>> {
+        let task = terminal_launcher::request_to_task(request);
+        self.spawn_task(&task, window, cx)
     }
 
     pub fn spawn_task(
@@ -1096,6 +1139,21 @@ impl TerminalPanel {
         self.active_pane.read(cx).items_len() == 0 && self.pending_terminals_to_add == 0
     }
 
+    fn terminal_control_env(&self, cx: &App) -> HashMap<String, String> {
+        let mut env = HashMap::default();
+        if let Some(server) = terminal_launcher::global(cx) {
+            env.insert(
+                TERMINAL_LAUNCHER_SOCKET_ENV.to_string(),
+                server.read(cx).socket_path().to_string_lossy().into_owned(),
+            );
+            env.insert(
+                TERMINAL_LAUNCHER_WORKSPACE_ENV.to_string(),
+                self.terminal_control_workspace_token.clone(),
+            );
+        }
+        env
+    }
+
     pub fn assistant_enabled(&self) -> bool {
         self.assistant_enabled
     }
@@ -1196,6 +1254,28 @@ pub fn prepare_task_for_spawn(
 
 fn is_enabled_in_workspace(workspace: &Workspace, cx: &App) -> bool {
     workspace.project().read(cx).supports_terminal(cx)
+}
+
+fn register_terminal_control_workspace(
+    terminal_panel: Entity<TerminalPanel>,
+    workspace: &Workspace,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (token, env) = {
+        let terminal_panel = terminal_panel.read(cx);
+        (
+            terminal_panel.terminal_control_workspace_token.clone(),
+            terminal_panel.terminal_control_env(cx),
+        )
+    };
+    workspace.project().update(cx, |project, cx| {
+        project
+            .agent_server_store()
+            .update(cx, |store, _| store.set_terminal_launcher_env(env));
+    });
+    let window_handle = window.window_handle();
+    terminal_launcher::register_workspace(token, window_handle, terminal_panel, cx);
 }
 
 pub fn new_terminal_pane(

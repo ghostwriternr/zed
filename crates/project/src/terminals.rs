@@ -367,6 +367,7 @@ impl Project {
         };
 
         let path_style = self.path_style(cx);
+        let terminal_launcher_env = self.agent_server_store().read(cx).terminal_launcher_env();
 
         // Prepare a task for resolving the environment
         let env_task =
@@ -377,6 +378,7 @@ impl Project {
             let shell_kind = ShellKind::new(&shell, path_style.is_windows());
             let mut env = env_task.await.unwrap_or_default();
             env.extend(settings.env);
+            env.extend(terminal_launcher_env);
 
             let activation_script = maybe!(async {
                 for toolchain in toolchains {

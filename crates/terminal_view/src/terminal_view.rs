@@ -1,5 +1,6 @@
 mod persistence;
 pub mod terminal_element;
+mod terminal_launcher;
 pub mod terminal_panel;
 mod terminal_path_like_target;
 pub mod terminal_scrollbar;
