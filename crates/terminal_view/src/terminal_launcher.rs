@@ -194,6 +194,7 @@ impl TerminalLauncher {
     }
 
     #[cfg(test)]
+    #[cfg(test)]
     pub(crate) fn contains_workspace(&self, token: &str) -> bool {
         self.registry.borrow().contains(token)
     }
@@ -258,6 +259,7 @@ impl TerminalLauncherRegistry {
         self.workspaces.remove(token);
     }
 
+    #[cfg(test)]
     pub fn contains(&self, token: &str) -> bool {
         self.workspaces.contains_key(token)
     }

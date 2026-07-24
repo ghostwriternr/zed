@@ -85,6 +85,9 @@ pub struct TerminalPanel {
     deferred_tasks: HashMap<TaskId, Task<()>>,
     assistant_enabled: bool,
     active: bool,
+    /// Opaque launcher workspace token for this panel. Read by tests; production
+    /// paths use `terminal_control_context` / env helpers instead.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) terminal_control_workspace_token: String,
     terminal_control_context: Option<TerminalControlContext>,
 }
