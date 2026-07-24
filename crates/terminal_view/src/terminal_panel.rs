@@ -5,6 +5,7 @@ use crate::{
     persistence::{
         SerializedItems, SerializedTerminalPanel, deserialize_terminal_panel, serialize_pane_group,
     },
+    terminal_launcher::{self, TerminalControlContext, TerminalLaunchRequest},
 };
 use breadcrumbs::Breadcrumbs;
 use collections::HashMap;
@@ -84,6 +85,8 @@ pub struct TerminalPanel {
     deferred_tasks: HashMap<TaskId, Task<()>>,
     assistant_enabled: bool,
     active: bool,
+    pub(crate) terminal_control_workspace_token: String,
+    terminal_control_context: Option<TerminalControlContext>,
 }
 
 impl TerminalPanel {
@@ -91,6 +94,22 @@ impl TerminalPanel {
         let project = workspace.project();
         let pane = new_terminal_pane(workspace.weak_handle(), project.clone(), false, window, cx);
         let center = PaneGroup::new(pane.clone());
+        let token = terminal_launcher::new_workspace_token();
+        let context = terminal_launcher::control_context(token.clone(), cx);
+        if context.is_some() {
+            terminal_launcher::register_workspace(
+                token.clone(),
+                window.window_handle(),
+                cx.entity(),
+                cx,
+            );
+        }
+        let release_token = token.clone();
+        cx.on_release(move |_, cx| {
+            terminal_launcher::unregister_workspace(&release_token, cx);
+        })
+        .detach();
+
         let terminal_panel = Self {
             center,
             active_pane: pane,
@@ -101,6 +120,8 @@ impl TerminalPanel {
             deferred_tasks: HashMap::default(),
             assistant_enabled: false,
             active: false,
+            terminal_control_workspace_token: token,
+            terminal_control_context: context,
         };
         terminal_panel.apply_tab_bar_buttons(&terminal_panel.active_pane, cx);
         terminal_panel
@@ -529,6 +550,28 @@ impl TerminalPanel {
                 }
             })
             .detach_and_log_err(cx);
+    }
+
+    pub fn spawn_terminal_launch_request(
+        &mut self,
+        request: TerminalLaunchRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WeakEntity<Terminal>>> {
+        let task = terminal_launcher::request_to_task(request);
+        self.spawn_task(&task, window, cx)
+    }
+
+    pub(crate) fn terminal_control_env(&self) -> HashMap<String, String> {
+        self.terminal_control_context
+            .as_ref()
+            .map(TerminalControlContext::env)
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn apply_terminal_control(&self, env: &mut HashMap<String, String>) {
+        env.extend(self.terminal_control_env());
     }
 
     pub fn spawn_task(

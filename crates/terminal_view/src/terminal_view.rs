@@ -106,6 +106,7 @@ actions!(
 pub struct RenameTerminal;
 
 pub fn init(cx: &mut App) {
+    terminal_launcher::init(cx);
     terminal_panel::init(cx);
 
     register_serializable_item::<TerminalView>(cx);
