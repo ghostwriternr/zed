@@ -5,7 +5,9 @@ use crate::{
     persistence::{
         SerializedItems, SerializedTerminalPanel, deserialize_terminal_panel, serialize_pane_group,
     },
-    terminal_launcher::{self, TerminalControlContext, TerminalLaunchRequest},
+    terminal_launcher::{
+        self, TerminalControlContext, TerminalLaunchMethod, TerminalLaunchRequest, launcher_task_id,
+    },
 };
 use breadcrumbs::Breadcrumbs;
 use collections::HashMap;
@@ -90,6 +92,8 @@ pub struct TerminalPanel {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) terminal_control_workspace_token: String,
     terminal_control_context: Option<TerminalControlContext>,
+    pending_launcher_ensures:
+        HashMap<String, Vec<oneshot::Sender<std::result::Result<WeakEntity<Terminal>, String>>>>,
 }
 
 impl TerminalPanel {
@@ -125,6 +129,7 @@ impl TerminalPanel {
             active: false,
             terminal_control_workspace_token: token,
             terminal_control_context: context,
+            pending_launcher_ensures: HashMap::default(),
         };
         terminal_panel.apply_tab_bar_buttons(&terminal_panel.active_pane, cx);
         terminal_panel
@@ -565,6 +570,147 @@ impl TerminalPanel {
     ) -> Task<Result<WeakEntity<Terminal>>> {
         let task = terminal_launcher::request_to_task(request);
         self.spawn_task(&task, window, cx)
+    }
+
+    pub fn ensure_terminal_launch_request(
+        &mut self,
+        request: TerminalLaunchRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(WeakEntity<Terminal>, bool)>> {
+        let TerminalLaunchMethod::Ensure(ensure) = request.method.clone() else {
+            return Task::ready(Err(anyhow!(
+                "ensure_terminal_launch_request only supports terminal.ensure"
+            )));
+        };
+
+        let session_key = ensure.session_key.clone();
+        let focus = ensure.focus;
+
+        if let Some((item_index, pane, terminal_view)) =
+            self.find_launcher_terminal_view(&session_key, cx)
+        {
+            if focus {
+                self.activate_terminal_view(&pane, item_index, true, window, cx);
+                let workspace = self.workspace.clone();
+                cx.spawn_in(window, async move |_, cx| {
+                    workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            workspace.focus_panel::<Self>(window, cx);
+                        })
+                        .ok();
+                })
+                .detach();
+            }
+            return Task::ready(Ok((terminal_view.read(cx).terminal().downgrade(), false)));
+        }
+
+        if self.pending_launcher_ensures.contains_key(&session_key) {
+            let (tx, rx) = oneshot::channel();
+            self.pending_launcher_ensures
+                .entry(session_key.clone())
+                .or_default()
+                .push(tx);
+            let workspace = self.workspace.clone();
+            return cx.spawn_in(window, async move |this, cx| {
+                let terminal = rx
+                    .await
+                    .map_err(|_| anyhow!("launcher ensure waiter dropped"))?
+                    .map_err(|error| anyhow!(error))?;
+                if focus {
+                    this.update_in(cx, |this, window, cx| {
+                        if let Some((item_index, pane, _)) =
+                            this.find_launcher_terminal_view(&session_key, cx)
+                        {
+                            this.activate_terminal_view(&pane, item_index, true, window, cx);
+                        }
+                    })
+                    .ok();
+                    workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            workspace.focus_panel::<Self>(window, cx);
+                        })
+                        .ok();
+                }
+                Ok((terminal, false))
+            });
+        }
+
+        self.pending_launcher_ensures
+            .insert(session_key.clone(), Vec::new());
+
+        let spawn = self.spawn_terminal_launch_request(request, window, cx);
+        cx.spawn(async move |this, cx| {
+            let result = spawn.await;
+            let notify = this.update(cx, |this, _| {
+                this.pending_launcher_ensures
+                    .remove(&session_key)
+                    .unwrap_or_default()
+            })?;
+
+            match &result {
+                Ok(terminal) => {
+                    for waiter in notify {
+                        waiter.send(Ok(terminal.clone())).ok();
+                    }
+                    Ok((terminal.clone(), true))
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    for waiter in notify {
+                        waiter.send(Err(message.clone())).ok();
+                    }
+                    Err(anyhow!(message))
+                }
+            }
+        })
+    }
+
+    pub fn close_terminal_launch_request(
+        &mut self,
+        request: TerminalLaunchRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let TerminalLaunchMethod::Close(close) = &request.method else {
+            return false;
+        };
+
+        let Some((_, pane, terminal_view)) =
+            self.find_launcher_terminal_view(&close.session_key, cx)
+        else {
+            return false;
+        };
+
+        pane.update(cx, |pane, cx| {
+            pane.remove_item(terminal_view.entity_id(), false, false, window, cx);
+        });
+        true
+    }
+
+    fn find_launcher_terminal_view(
+        &self,
+        session_key: &str,
+        cx: &App,
+    ) -> Option<(usize, Entity<Pane>, Entity<TerminalView>)> {
+        let expected_id = launcher_task_id(session_key);
+        for pane in self.center.panes() {
+            for (index, item) in pane.read(cx).items().enumerate() {
+                let Some(terminal_view) = item.act_as::<TerminalView>(cx) else {
+                    continue;
+                };
+                let matches = terminal_view
+                    .read(cx)
+                    .terminal()
+                    .read(cx)
+                    .task()
+                    .is_some_and(|task| task.spawned_task.id == expected_id);
+                if matches {
+                    return Some((index, pane.clone(), terminal_view));
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn terminal_control_env(&self) -> HashMap<String, String> {

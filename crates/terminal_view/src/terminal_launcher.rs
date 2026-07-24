@@ -194,7 +194,6 @@ impl TerminalLauncher {
     }
 
     #[cfg(test)]
-    #[cfg(test)]
     pub(crate) fn contains_workspace(&self, token: &str) -> bool {
         self.registry.borrow().contains(token)
     }
@@ -292,30 +291,34 @@ impl TerminalLauncherRegistry {
 
         match request.method {
             TerminalLaunchMethod::Ensure(_) => {
-                // Task 2 will route ensure through panel reuse; keep create-style spawn for now.
                 let task = cx.update_window(window_handle, |_, window, cx| {
                     terminal_panel.update(cx, |terminal_panel, cx| {
-                        terminal_panel.spawn_terminal_launch_request(request, window, cx)
+                        terminal_panel.ensure_terminal_launch_request(request, window, cx)
                     })
                 });
 
                 match task {
                     Ok(Ok(task)) => cx.spawn(async move |_| {
-                        let terminal = task.await?;
+                        let (terminal, created) = task.await?;
                         Ok(TerminalLauncherResponse::Ensured {
                             terminal_id: terminal.entity_id().as_u64(),
-                            created: true,
+                            created,
                         })
                     }),
                     Ok(Err(error)) | Err(error) => Task::ready(Err(error)),
                 }
             }
             TerminalLaunchMethod::Close(_) => {
-                // Task 2 implements panel close routing.
-                let _ = (window_handle, terminal_panel);
-                Task::ready(Err(anyhow!(
-                    "terminal.close routing is not implemented yet"
-                )))
+                let closed = cx.update_window(window_handle, |_, window, cx| {
+                    terminal_panel.update(cx, |terminal_panel, cx| {
+                        terminal_panel.close_terminal_launch_request(request, window, cx)
+                    })
+                });
+
+                match closed {
+                    Ok(Ok(closed)) => Task::ready(Ok(TerminalLauncherResponse::Closed { closed })),
+                    Ok(Err(error)) | Err(error) => Task::ready(Err(error)),
+                }
             }
         }
     }
@@ -769,12 +772,311 @@ mod tests {
         cx.run_until_parked();
 
         assert!(
-            matches!(response, TerminalLauncherResponse::Ensured { .. }),
+            matches!(
+                response,
+                TerminalLauncherResponse::Ensured { created: true, .. }
+            ),
             "unexpected response: {response:?}"
         );
         let panel_items_after =
             terminal_panel.read_with(cx, |panel, cx| panel.active_pane.read(cx).items_len());
         assert_eq!(panel_items_after, panel_items_before + 1);
+
+        // Close the created launcher tab so the panel does not leak test items.
+        let close = parse_request(
+            r#"{"id":8,"workspace":"workspace-a","method":"terminal.close","params":{"sessionKey":"pi-live-a"}}"#,
+        )
+        .expect("terminal.close request should parse");
+        let closed = cx
+            .update(|cx| registry.handle_request(close, cx))
+            .await
+            .expect("close should route");
+        assert_eq!(closed, TerminalLauncherResponse::Closed { closed: true });
+    }
+
+    fn ensure_request(id: u64, workspace: &str, session_key: &str) -> TerminalLaunchRequest {
+        parse_request(&format!(
+            r#"{{"id":{id},"workspace":"{workspace}","method":"terminal.ensure","params":{{"sessionKey":"{session_key}","command":"cat","closeOnExit":false}}}}"#
+        ))
+        .expect("ensure request should parse")
+    }
+
+    fn close_request(id: u64, workspace: &str, session_key: &str) -> TerminalLaunchRequest {
+        parse_request(&format!(
+            r#"{{"id":{id},"workspace":"{workspace}","method":"terminal.close","params":{{"sessionKey":"{session_key}"}}}}"#
+        ))
+        .expect("close request should parse")
+    }
+
+    fn panel_item_count(panel: &Entity<TerminalPanel>, cx: &TestAppContext) -> usize {
+        panel.read_with(cx, |panel, cx| {
+            panel
+                .center
+                .panes()
+                .iter()
+                .map(|pane| pane.read(cx).items_len())
+                .sum()
+        })
+    }
+
+    async fn handle(
+        registry: &TerminalLauncherRegistry,
+        request: TerminalLaunchRequest,
+        cx: &mut TestAppContext,
+    ) -> TerminalLauncherResponse {
+        let response = cx
+            .update(|cx| registry.handle_request(request, cx))
+            .await
+            .expect("launcher request should succeed");
+        cx.run_until_parked();
+        response
+    }
+
+    #[gpui::test]
+    async fn ensure_reuses_existing_launcher_tab(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let mut registry = TerminalLauncherRegistry::default();
+        registry.register_workspace(
+            "workspace-a".to_string(),
+            window_handle.into(),
+            terminal_panel.clone(),
+        );
+
+        let first = handle(&registry, ensure_request(1, "workspace-a", "A"), cx).await;
+        let second = handle(&registry, ensure_request(2, "workspace-a", "A"), cx).await;
+
+        let TerminalLauncherResponse::Ensured {
+            terminal_id: first_id,
+            created: first_created,
+        } = first
+        else {
+            panic!("expected ensured response, got {first:?}");
+        };
+        let TerminalLauncherResponse::Ensured {
+            terminal_id: second_id,
+            created: second_created,
+        } = second
+        else {
+            panic!("expected ensured response, got {second:?}");
+        };
+
+        assert!(first_created);
+        assert!(!second_created);
+        assert_eq!(first_id, second_id);
+        assert_eq!(panel_item_count(&terminal_panel, cx), 1);
+
+        let _ = handle(&registry, close_request(3, "workspace-a", "A"), cx).await;
+    }
+
+    #[gpui::test]
+    async fn concurrent_ensures_coalesce_to_one_tab(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let mut registry = TerminalLauncherRegistry::default();
+        registry.register_workspace(
+            "workspace-a".to_string(),
+            window_handle.into(),
+            terminal_panel.clone(),
+        );
+
+        let first_task =
+            cx.update(|cx| registry.handle_request(ensure_request(1, "workspace-a", "A"), cx));
+        let second_task =
+            cx.update(|cx| registry.handle_request(ensure_request(2, "workspace-a", "A"), cx));
+
+        let (first, second) = futures::join!(first_task, second_task);
+        let first = first.expect("first concurrent ensure should succeed");
+        let second = second.expect("second concurrent ensure should succeed");
+        cx.run_until_parked();
+
+        let TerminalLauncherResponse::Ensured {
+            terminal_id: first_id,
+            created: first_created,
+        } = first
+        else {
+            panic!("expected ensured response, got {first:?}");
+        };
+        let TerminalLauncherResponse::Ensured {
+            terminal_id: second_id,
+            created: second_created,
+        } = second
+        else {
+            panic!("expected ensured response, got {second:?}");
+        };
+
+        assert_eq!(first_id, second_id);
+        assert_eq!(first_created ^ second_created, true);
+        assert_eq!(panel_item_count(&terminal_panel, cx), 1);
+
+        let _ = handle(&registry, close_request(3, "workspace-a", "A"), cx).await;
+    }
+
+    #[gpui::test]
+    async fn ensure_distinct_keys_create_independent_tabs(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let mut registry = TerminalLauncherRegistry::default();
+        registry.register_workspace(
+            "workspace-a".to_string(),
+            window_handle.into(),
+            terminal_panel.clone(),
+        );
+
+        let a = handle(&registry, ensure_request(1, "workspace-a", "A"), cx).await;
+        let b = handle(&registry, ensure_request(2, "workspace-a", "B"), cx).await;
+
+        let TerminalLauncherResponse::Ensured {
+            terminal_id: a_id,
+            created: a_created,
+        } = a
+        else {
+            panic!("expected ensured response, got {a:?}");
+        };
+        let TerminalLauncherResponse::Ensured {
+            terminal_id: b_id,
+            created: b_created,
+        } = b
+        else {
+            panic!("expected ensured response, got {b:?}");
+        };
+
+        assert!(a_created && b_created);
+        assert_ne!(a_id, b_id);
+        assert_eq!(panel_item_count(&terminal_panel, cx), 2);
+
+        let _ = handle(&registry, close_request(3, "workspace-a", "A"), cx).await;
+        let _ = handle(&registry, close_request(4, "workspace-a", "B"), cx).await;
+    }
+
+    #[gpui::test]
+    async fn close_removes_only_matching_key(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let mut registry = TerminalLauncherRegistry::default();
+        registry.register_workspace(
+            "workspace-a".to_string(),
+            window_handle.into(),
+            terminal_panel.clone(),
+        );
+
+        let a = handle(&registry, ensure_request(1, "workspace-a", "A"), cx).await;
+        let b = handle(&registry, ensure_request(2, "workspace-a", "B"), cx).await;
+        let TerminalLauncherResponse::Ensured {
+            terminal_id: b_id, ..
+        } = b
+        else {
+            panic!("expected ensured response, got {b:?}");
+        };
+        let _ = a;
+
+        let closed = handle(&registry, close_request(3, "workspace-a", "A"), cx).await;
+        assert_eq!(closed, TerminalLauncherResponse::Closed { closed: true });
+        assert_eq!(panel_item_count(&terminal_panel, cx), 1);
+
+        let again = handle(&registry, ensure_request(4, "workspace-a", "B"), cx).await;
+        let TerminalLauncherResponse::Ensured {
+            terminal_id: again_id,
+            created: again_created,
+        } = again
+        else {
+            panic!("expected ensured response, got {again:?}");
+        };
+        assert!(!again_created);
+        assert_eq!(again_id, b_id);
+
+        let missing = handle(&registry, close_request(5, "workspace-a", "A"), cx).await;
+        assert_eq!(missing, TerminalLauncherResponse::Closed { closed: false });
+
+        let _ = handle(&registry, close_request(6, "workspace-a", "B"), cx).await;
+    }
+
+    #[gpui::test]
+    async fn ensure_after_close_creates_replacement(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let mut registry = TerminalLauncherRegistry::default();
+        registry.register_workspace(
+            "workspace-a".to_string(),
+            window_handle.into(),
+            terminal_panel.clone(),
+        );
+
+        let first = handle(&registry, ensure_request(1, "workspace-a", "A"), cx).await;
+        let TerminalLauncherResponse::Ensured {
+            terminal_id: first_id,
+            ..
+        } = first
+        else {
+            panic!("expected ensured response, got {first:?}");
+        };
+
+        let closed = handle(&registry, close_request(2, "workspace-a", "A"), cx).await;
+        assert_eq!(closed, TerminalLauncherResponse::Closed { closed: true });
+        assert_eq!(panel_item_count(&terminal_panel, cx), 0);
+
+        let second = handle(&registry, ensure_request(3, "workspace-a", "A"), cx).await;
+        let TerminalLauncherResponse::Ensured {
+            terminal_id: second_id,
+            created: second_created,
+        } = second
+        else {
+            panic!("expected ensured response, got {second:?}");
+        };
+
+        assert!(second_created);
+        assert_ne!(first_id, second_id);
+        assert_eq!(panel_item_count(&terminal_panel, cx), 1);
+
+        let _ = handle(&registry, close_request(4, "workspace-a", "A"), cx).await;
+    }
+
+    #[gpui::test]
+    async fn same_key_is_isolated_across_workspace_panels(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_a, panel_a) = init_workspace_with_panel(cx).await;
+        let (window_b, panel_b) = init_workspace_with_panel(cx).await;
+        let mut registry = TerminalLauncherRegistry::default();
+        registry.register_workspace("workspace-a".to_string(), window_a.into(), panel_a.clone());
+        registry.register_workspace("workspace-b".to_string(), window_b.into(), panel_b.clone());
+
+        let a = handle(&registry, ensure_request(1, "workspace-a", "shared"), cx).await;
+        let b = handle(&registry, ensure_request(2, "workspace-b", "shared"), cx).await;
+
+        let TerminalLauncherResponse::Ensured {
+            terminal_id: a_id,
+            created: a_created,
+        } = a
+        else {
+            panic!("expected ensured response, got {a:?}");
+        };
+        let TerminalLauncherResponse::Ensured {
+            terminal_id: b_id,
+            created: b_created,
+        } = b
+        else {
+            panic!("expected ensured response, got {b:?}");
+        };
+
+        assert!(a_created && b_created);
+        assert_ne!(a_id, b_id);
+        assert_eq!(panel_item_count(&panel_a, cx), 1);
+        assert_eq!(panel_item_count(&panel_b, cx), 1);
+
+        let _ = handle(&registry, close_request(3, "workspace-a", "shared"), cx).await;
+        let _ = handle(&registry, close_request(4, "workspace-b", "shared"), cx).await;
     }
 
     #[gpui::test]
@@ -816,6 +1118,7 @@ mod tests {
             serde_json::from_str(response.trim_end()).expect("response should be valid JSON");
         assert_eq!(response["id"], 7);
         assert!(response["result"]["terminalId"].as_u64().is_some());
+        assert_eq!(response["result"]["created"], true);
     }
 
     #[gpui::test]
