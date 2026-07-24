@@ -291,7 +291,8 @@ impl TerminalLauncherRegistry {
         };
 
         match request.method {
-            TerminalLaunchMethod::Create(_) => {
+            TerminalLaunchMethod::Ensure(_) => {
+                // Task 2 will route ensure through panel reuse; keep create-style spawn for now.
                 let task = cx.update_window(window_handle, |_, window, cx| {
                     terminal_panel.update(cx, |terminal_panel, cx| {
                         terminal_panel.spawn_terminal_launch_request(request, window, cx)
@@ -301,12 +302,20 @@ impl TerminalLauncherRegistry {
                 match task {
                     Ok(Ok(task)) => cx.spawn(async move |_| {
                         let terminal = task.await?;
-                        Ok(TerminalLauncherResponse::Created {
+                        Ok(TerminalLauncherResponse::Ensured {
                             terminal_id: terminal.entity_id().as_u64(),
+                            created: true,
                         })
                     }),
                     Ok(Err(error)) | Err(error) => Task::ready(Err(error)),
                 }
+            }
+            TerminalLaunchMethod::Close(_) => {
+                // Task 2 implements panel close routing.
+                let _ = (window_handle, terminal_panel);
+                Task::ready(Err(anyhow!(
+                    "terminal.close routing is not implemented yet"
+                )))
             }
         }
     }
@@ -342,12 +351,14 @@ pub struct TerminalLaunchRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TerminalLaunchMethod {
-    Create(TerminalCreateParams),
+    Ensure(TerminalEnsureParams),
+    Close(TerminalCloseParams),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TerminalCreateParams {
+pub struct TerminalEnsureParams {
+    pub session_key: String,
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -359,6 +370,14 @@ pub struct TerminalCreateParams {
     pub label: Option<String>,
     #[serde(default)]
     pub close_on_exit: bool,
+    #[serde(default)]
+    pub focus: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCloseParams {
+    pub session_key: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,7 +391,8 @@ struct RawLaunchRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TerminalLauncherResponse {
-    Created { terminal_id: u64 },
+    Ensured { terminal_id: u64, created: bool },
+    Closed { closed: bool },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -390,10 +410,21 @@ pub fn parse_request(raw: &str) -> Result<TerminalLaunchRequest> {
         serde_json::from_str(raw).context("invalid terminal launcher request")?;
 
     let method = match raw.method.as_str() {
-        "terminal.create" => {
-            let params: TerminalCreateParams =
+        "terminal.ensure" => {
+            let params: TerminalEnsureParams =
                 serde_json::from_value(raw.params).context("invalid terminal launcher request")?;
-            TerminalLaunchMethod::Create(params)
+            if params.session_key.is_empty() {
+                bail!("invalid terminal launcher request: empty sessionKey");
+            }
+            TerminalLaunchMethod::Ensure(params)
+        }
+        "terminal.close" => {
+            let params: TerminalCloseParams =
+                serde_json::from_value(raw.params).context("invalid terminal launcher request")?;
+            if params.session_key.is_empty() {
+                bail!("invalid terminal launcher request: empty sessionKey");
+            }
+            TerminalLaunchMethod::Close(params)
         }
         _ => bail!("invalid terminal launcher request: unsupported method"),
     };
@@ -405,39 +436,49 @@ pub fn parse_request(raw: &str) -> Result<TerminalLaunchRequest> {
     })
 }
 
+pub(crate) fn launcher_task_id(session_key: &str) -> TaskId {
+    TaskId(format!("terminal-launcher:{session_key}"))
+}
+
 pub fn request_to_task(request: TerminalLaunchRequest) -> SpawnInTerminal {
-    let TerminalLaunchMethod::Create(create) = request.method;
-    let label = create
+    let TerminalLaunchMethod::Ensure(ensure) = request.method else {
+        panic!("request_to_task only supports terminal.ensure");
+    };
+    let label = ensure
         .label
         .clone()
         .filter(|label| !label.is_empty())
         .unwrap_or_else(|| {
-            if create.args.is_empty() {
-                create.command.clone()
+            if ensure.args.is_empty() {
+                ensure.command.clone()
             } else {
-                format!("{} {}", create.command, create.args.join(" "))
+                format!("{} {}", ensure.command, ensure.args.join(" "))
             }
         });
-    let command_label = if create.args.is_empty() {
-        create.command.clone()
+    let command_label = if ensure.args.is_empty() {
+        ensure.command.clone()
     } else {
-        format!("{} {}", create.command, create.args.join(" "))
+        format!("{} {}", ensure.command, ensure.args.join(" "))
     };
 
     SpawnInTerminal {
-        id: TaskId(format!("terminal-launcher-{}", request.id)),
+        id: launcher_task_id(&ensure.session_key),
         full_label: label.clone(),
         label,
-        command: Some(create.command),
-        args: create.args,
+        command: Some(ensure.command),
+        args: ensure.args,
         command_label,
-        cwd: create.cwd,
-        env: create.env,
+        cwd: ensure.cwd,
+        env: ensure.env,
         use_new_terminal: true,
         allow_concurrent_runs: true,
-        reveal: RevealStrategy::Always,
+        reveal: if ensure.focus {
+            RevealStrategy::Always
+        } else {
+            RevealStrategy::NoFocus
+        },
         reveal_target: RevealTarget::Dock,
-        hide: if create.close_on_exit {
+        hide: if ensure.close_on_exit {
             HideStrategy::Always
         } else {
             HideStrategy::Never
@@ -448,8 +489,14 @@ pub fn request_to_task(request: TerminalLaunchRequest) -> SpawnInTerminal {
 
 pub fn success_response(id: u64, response: TerminalLauncherResponse) -> TerminalLauncherSuccess {
     let result = match response {
-        TerminalLauncherResponse::Created { terminal_id } => {
-            serde_json::json!({ "terminalId": terminal_id })
+        TerminalLauncherResponse::Ensured {
+            terminal_id,
+            created,
+        } => {
+            serde_json::json!({ "terminalId": terminal_id, "created": created })
+        }
+        TerminalLauncherResponse::Closed { closed } => {
+            serde_json::json!({ "closed": closed })
         }
     };
     TerminalLauncherSuccess { id, result }
@@ -491,22 +538,54 @@ mod tests {
     }
 
     #[test]
-    fn parses_terminal_create_request() {
+    fn parses_terminal_ensure_request() {
         let request = parse_request(
-            r#"{"id":7,"workspace":"workspace-a","method":"terminal.create","params":{"command":"echo","args":["hello"],"label":"Probe","closeOnExit":true}}"#,
+            r#"{"id":7,"workspace":"workspace-a","method":"terminal.ensure","params":{"sessionKey":"pi-live-a","command":"tmux","args":["attach-session","-t","pi-live-a"],"label":"Pi live","closeOnExit":true,"focus":false}}"#,
         )
         .unwrap();
         assert_eq!(request.id, 7);
         assert_eq!(request.workspace_token, "workspace-a");
-        let TerminalLaunchMethod::Create(create) = request.method;
-        assert_eq!(create.command, "echo");
-        assert_eq!(create.args, vec!["hello"]);
-        assert!(create.close_on_exit);
+        let TerminalLaunchMethod::Ensure(ensure) = request.method else {
+            panic!("expected terminal.ensure");
+        };
+        assert_eq!(ensure.session_key, "pi-live-a");
+        assert_eq!(ensure.command, "tmux");
+        assert_eq!(ensure.args, vec!["attach-session", "-t", "pi-live-a"]);
+        assert_eq!(ensure.label.as_deref(), Some("Pi live"));
+        assert!(ensure.close_on_exit);
+        assert!(!ensure.focus);
     }
 
     #[test]
-    fn rejects_invalid_request() {
-        let error = parse_request(r#"{"method":"terminal.create"}"#).unwrap_err();
+    fn parses_terminal_close_request() {
+        let request = parse_request(
+            r#"{"id":8,"workspace":"workspace-a","method":"terminal.close","params":{"sessionKey":"pi-live-a"}}"#,
+        )
+        .unwrap();
+        assert_eq!(request.id, 8);
+        assert_eq!(request.workspace_token, "workspace-a");
+        let TerminalLaunchMethod::Close(close) = request.method else {
+            panic!("expected terminal.close");
+        };
+        assert_eq!(close.session_key, "pi-live-a");
+    }
+
+    #[test]
+    fn rejects_empty_session_key() {
+        let error = parse_request(
+            r#"{"id":7,"workspace":"workspace-a","method":"terminal.ensure","params":{"sessionKey":"","command":"tmux"}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid terminal launcher request")
+        );
+
+        let error = parse_request(
+            r#"{"id":8,"workspace":"workspace-a","method":"terminal.close","params":{"sessionKey":""}}"#,
+        )
+        .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -515,13 +594,38 @@ mod tests {
     }
 
     #[test]
-    fn serializes_created_terminal_id() {
-        let response = success_response(7, TerminalLauncherResponse::Created { terminal_id: 42 });
+    fn rejects_invalid_request() {
+        let error = parse_request(r#"{"method":"terminal.ensure"}"#).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid terminal launcher request")
+        );
+    }
+
+    #[test]
+    fn serializes_ensured_and_closed_responses() {
+        let response = success_response(
+            7,
+            TerminalLauncherResponse::Ensured {
+                terminal_id: 42,
+                created: false,
+            },
+        );
         assert_eq!(
             serde_json::to_value(response).unwrap(),
             serde_json::json!({
                 "id": 7,
-                "result": { "terminalId": 42 }
+                "result": { "terminalId": 42, "created": false }
+            })
+        );
+
+        let response = success_response(8, TerminalLauncherResponse::Closed { closed: true });
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({
+                "id": 8,
+                "result": { "closed": true }
             })
         );
     }
@@ -622,9 +726,9 @@ mod tests {
         registry.unregister_workspace("workspace-a");
 
         let request = parse_request(
-            r#"{"id":7,"workspace":"workspace-a","method":"terminal.create","params":{"command":"echo"}}"#,
+            r#"{"id":7,"workspace":"workspace-a","method":"terminal.ensure","params":{"sessionKey":"pi-live-a","command":"echo"}}"#,
         )
-        .expect("terminal.create request should parse");
+        .expect("terminal.ensure request should parse");
         let error = cx
             .update(|cx| registry.handle_request(request, cx))
             .await
@@ -654,9 +758,9 @@ mod tests {
         let panel_items_before =
             terminal_panel.read_with(cx, |panel, cx| panel.active_pane.read(cx).items_len());
         let request = parse_request(
-            r#"{"id":7,"workspace":"workspace-a","method":"terminal.create","params":{"command":"echo","args":["hello"],"label":"Pi live terminal"}}"#,
+            r#"{"id":7,"workspace":"workspace-a","method":"terminal.ensure","params":{"sessionKey":"pi-live-a","command":"echo","args":["hello"],"label":"Pi live terminal"}}"#,
         )
-        .expect("terminal.create request should parse");
+        .expect("terminal.ensure request should parse");
 
         let response = cx
             .update(|cx| registry.handle_request(request, cx))
@@ -665,7 +769,7 @@ mod tests {
         cx.run_until_parked();
 
         assert!(
-            matches!(response, TerminalLauncherResponse::Created { .. }),
+            matches!(response, TerminalLauncherResponse::Ensured { .. }),
             "unexpected response: {response:?}"
         );
         let panel_items_after =
@@ -696,7 +800,7 @@ mod tests {
                     let mut stream = UnixStream::connect(socket_path).await?;
                     stream
                         .write_all(
-                            br#"{"id":7,"workspace":"workspace-a","method":"terminal.create","params":{"command":"echo","args":["hello"],"label":"Pi live terminal"}}
+                            br#"{"id":7,"workspace":"workspace-a","method":"terminal.ensure","params":{"sessionKey":"pi-live-a","command":"echo","args":["hello"],"label":"Pi live terminal"}}
 "#,
                         )
                         .await?;
@@ -751,12 +855,13 @@ mod tests {
     }
 
     #[test]
-    fn request_to_task_maps_create_params() {
+    fn request_to_task_maps_ensure_params() {
         let request = parse_request(
-            r#"{"id":9,"workspace":"workspace-a","method":"terminal.create","params":{"command":"tmux","args":["attach","-t","pi"],"cwd":"/tmp/work","env":{"FOO":"bar"},"label":"Pi live","closeOnExit":true}}"#,
+            r#"{"id":9,"workspace":"workspace-a","method":"terminal.ensure","params":{"sessionKey":"pi-live-a","command":"tmux","args":["attach","-t","pi"],"cwd":"/tmp/work","env":{"FOO":"bar"},"label":"Pi live","closeOnExit":true,"focus":false}}"#,
         )
         .unwrap();
         let task = request_to_task(request);
+        assert_eq!(task.id, launcher_task_id("pi-live-a"));
         assert_eq!(task.command.as_deref(), Some("tmux"));
         assert_eq!(task.args, vec!["attach", "-t", "pi"]);
         assert_eq!(task.cwd.as_deref(), Some(Path::new("/tmp/work")));
@@ -765,25 +870,29 @@ mod tests {
         assert_eq!(task.full_label, "Pi live");
         assert!(task.use_new_terminal);
         assert!(task.allow_concurrent_runs);
-        assert_eq!(task.reveal, RevealStrategy::Always);
+        assert_eq!(task.reveal, RevealStrategy::NoFocus);
         assert_eq!(task.reveal_target, RevealTarget::Dock);
         assert_eq!(task.hide, HideStrategy::Always);
 
-        let request = parse_request(
-            r#"{"id":10,"workspace":"workspace-a","method":"terminal.create","params":{"command":"echo","args":["hi"]}}"#,
+        let focused_request = parse_request(
+            r#"{"id":10,"workspace":"workspace-a","method":"terminal.ensure","params":{"sessionKey":"pi-live-b","command":"echo","args":["hi"],"focus":true}}"#,
         )
         .unwrap();
-        let task = request_to_task(request);
-        assert_eq!(task.label, "echo hi");
-        assert_eq!(task.hide, HideStrategy::Never);
+        let focused_task = request_to_task(focused_request);
+        assert_eq!(focused_task.id, launcher_task_id("pi-live-b"));
+        assert_eq!(focused_task.reveal, RevealStrategy::Always);
+        assert_eq!(focused_task.label, "echo hi");
+        assert_eq!(focused_task.hide, HideStrategy::Never);
 
         let request = parse_request(
-            r#"{"id":11,"workspace":"workspace-a","method":"terminal.create","params":{"command":"echo"}}"#,
+            r#"{"id":11,"workspace":"workspace-a","method":"terminal.ensure","params":{"sessionKey":"pi-live-c","command":"echo"}}"#,
         )
         .unwrap();
         let task = request_to_task(request);
+        assert_eq!(task.id, launcher_task_id("pi-live-c"));
         assert_eq!(task.label, "echo");
         assert_eq!(task.command_label, "echo");
+        assert_eq!(task.reveal, RevealStrategy::NoFocus);
     }
 
     #[test]
