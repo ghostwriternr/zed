@@ -1309,6 +1309,7 @@ pub enum Event {
     ModalOpened,
     Activate,
     PanelAdded(AnyView),
+    PanelsInitialized,
     WorktreeCreationChanged,
 }
 
@@ -1426,6 +1427,7 @@ pub struct Workspace {
     open_in_dev_container: bool,
     _dev_container_task: Option<Task<Result<()>>>,
     _panels_task: Option<Task<Result<()>>>,
+    panels_initialized: bool,
     sidebar_focus_handle: Option<FocusHandle>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
     /// Shared with the parent `MultiWorkspace` and any sibling workspaces: holds
@@ -1845,6 +1847,7 @@ impl Workspace {
             bottom_dock,
             right_dock,
             _panels_task: None,
+            panels_initialized: false,
             project: project.clone(),
             follower_states: Default::default(),
             last_leaders_by_pane: Default::default(),
@@ -2633,6 +2636,15 @@ impl Workspace {
 
     pub fn take_panels_task(&mut self) -> Option<Task<Result<()>>> {
         self._panels_task.take()
+    }
+
+    pub fn panels_initialized(&self) -> bool {
+        self.panels_initialized
+    }
+
+    pub fn mark_panels_initialized(&mut self, cx: &mut Context<Self>) {
+        self.panels_initialized = true;
+        cx.emit(Event::PanelsInitialized);
     }
 
     pub fn user_store(&self) -> &Entity<UserStore> {

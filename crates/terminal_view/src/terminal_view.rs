@@ -2003,65 +2003,80 @@ pub async fn terminal_control_env_for_workspace(
     workspace: &WeakEntity<Workspace>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> HashMap<String, String> {
-    if let Some(env) = workspace.upgrade().and_then(|workspace| {
-        cx.update(|_, cx| {
-            workspace
-                .read(cx)
-                .panel::<TerminalPanel>(cx)
-                .map(|panel| panel.read(cx).terminal_control_env())
-        })
-        .ok()
-        .flatten()
-    }) {
-        return env;
-    }
-
     let Some(workspace_entity) = workspace.upgrade() else {
         return HashMap::default();
     };
 
+    let state = cx.update(|_, cx| {
+        let workspace = workspace_entity.read(cx);
+        (
+            workspace
+                .panel::<TerminalPanel>(cx)
+                .map(|panel| panel.read(cx).terminal_control_env()),
+            workspace.panels_initialized(),
+        )
+    });
+    match state {
+        Ok((Some(env), _)) => return env,
+        Ok((None, true)) | Err(_) => return HashMap::default(),
+        Ok((None, false)) => {}
+    }
+
     let (tx, rx) = oneshot::channel();
     let mut tx = Some(tx);
     let subscription = cx.subscribe(&workspace_entity, move |workspace, event, cx| {
-        if !matches!(event, workspace::Event::PanelAdded(_)) {
+        if !matches!(
+            event,
+            workspace::Event::PanelAdded(_) | workspace::Event::PanelsInitialized
+        ) {
             return;
         }
-        let Some(env) = workspace
+        let env = workspace
             .read(cx)
             .panel::<TerminalPanel>(cx)
-            .map(|panel| panel.read(cx).terminal_control_env())
-        else {
+            .map(|panel| panel.read(cx).terminal_control_env());
+        if env.is_none() && !matches!(event, workspace::Event::PanelsInitialized) {
             return;
-        };
+        }
         if let Some(tx) = tx.take() {
-            let _ = tx.send(env);
+            let _ = tx.send(env.unwrap_or_default());
         }
     });
-
-    // Panel may have been added between the initial lookup and subscribe.
-    if let Some(env) = cx
-        .update(|_, cx| {
-            workspace_entity
-                .read(cx)
-                .panel::<TerminalPanel>(cx)
-                .map(|panel| panel.read(cx).terminal_control_env())
+    let (released_tx, released_rx) = oneshot::channel();
+    let release_subscription = match cx.update(|_, cx| {
+        cx.observe_release(&workspace_entity, move |_, _| {
+            let _ = released_tx.send(());
         })
-        .ok()
-        .flatten()
-    {
-        drop(subscription);
-        return env;
+    }) {
+        Ok(subscription) => subscription,
+        Err(_) => return HashMap::default(),
+    };
+
+    // Panel initialization may have completed between the initial lookup and
+    // subscription registration.
+    match cx.update(|_, cx| {
+        let workspace = workspace_entity.read(cx);
+        (
+            workspace
+                .panel::<TerminalPanel>(cx)
+                .map(|panel| panel.read(cx).terminal_control_env()),
+            workspace.panels_initialized(),
+        )
+    }) {
+        Ok((Some(env), _)) => return env,
+        Ok((None, true)) | Err(_) => return HashMap::default(),
+        Ok((None, false)) => {}
     }
 
-    // Do not pin the workspace while waiting. If panel loading fails or the
-    // workspace is released, fall back so terminal creation cannot hang.
+    // Do not pin the workspace while waiting. Workspace release cancels the
+    // wait and preserves the silent empty-environment fallback.
     drop(workspace_entity);
-    let timeout = cx.background_executor().timer(Duration::from_secs(5));
     let env = futures::select! {
         env = futures::FutureExt::fuse(rx) => env.unwrap_or_default(),
-        _ = futures::FutureExt::fuse(timeout) => HashMap::default(),
+        _ = futures::FutureExt::fuse(released_rx) => HashMap::default(),
     };
     drop(subscription);
+    drop(release_subscription);
     env
 }
 
@@ -3052,6 +3067,31 @@ mod tests {
             .unwrap()
             .await;
         assert_eq!(immediate, expected);
+    }
+
+    #[gpui::test]
+    async fn terminal_control_env_falls_back_when_panel_initialization_finishes(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            crate::init(cx);
+        });
+        let (_project, workspace, window) = init_test_with_window(cx).await;
+
+        let workspace_weak = workspace.downgrade();
+        let env_task = window
+            .update(cx, |_, window, cx| {
+                window.spawn(cx, async move |cx| {
+                    super::terminal_control_env_for_workspace(&workspace_weak, cx).await
+                })
+            })
+            .unwrap();
+        cx.executor().run_until_parked();
+
+        workspace.update(cx, |workspace, cx| workspace.mark_panels_initialized(cx));
+
+        assert!(env_task.await.is_empty());
     }
 
     // Terminal rename tests
