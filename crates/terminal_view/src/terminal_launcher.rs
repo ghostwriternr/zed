@@ -372,8 +372,8 @@ pub fn parse_request(raw: &str) -> Result<TerminalLaunchRequest> {
 
     let method = match raw.method.as_str() {
         "terminal.create" => {
-            let params: TerminalCreateParams = serde_json::from_value(raw.params)
-                .context("invalid terminal launcher request")?;
+            let params: TerminalCreateParams =
+                serde_json::from_value(raw.params).context("invalid terminal launcher request")?;
             TerminalLaunchMethod::Create(params)
         }
         _ => bail!("invalid terminal launcher request: unsupported method"),
@@ -564,14 +564,8 @@ mod tests {
         });
 
         assert_ne!(token_a, token_b);
-        assert_eq!(
-            env_a.get(TERMINAL_CONTROL_WORKSPACE_ENV),
-            Some(&token_a)
-        );
-        assert_eq!(
-            env_b.get(TERMINAL_CONTROL_WORKSPACE_ENV),
-            Some(&token_b)
-        );
+        assert_eq!(env_a.get(TERMINAL_CONTROL_WORKSPACE_ENV), Some(&token_a));
+        assert_eq!(env_b.get(TERMINAL_CONTROL_WORKSPACE_ENV), Some(&token_b));
         assert_eq!(
             env_a.get(TERMINAL_CONTROL_SOCKET_ENV),
             env_b.get(TERMINAL_CONTROL_SOCKET_ENV)

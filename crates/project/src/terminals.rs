@@ -290,9 +290,10 @@ impl Project {
     pub fn create_terminal_shell(
         &mut self,
         cwd: Option<PathBuf>,
+        extra_env: HashMap<String, String>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
-        self.create_terminal_shell_internal(cwd, false, cx)
+        self.create_terminal_shell_internal(cwd, false, extra_env, cx)
     }
 
     /// Creates a local terminal even if the project is remote.
@@ -300,6 +301,7 @@ impl Project {
     /// In local projects: opens in the project directory (same as regular terminals).
     pub fn create_local_terminal(
         &mut self,
+        extra_env: HashMap<String, String>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
         let working_directory = if self.remote_client.is_some() {
@@ -309,7 +311,7 @@ impl Project {
             // Local project: use project directory like normal terminals
             self.active_project_directory(cx).map(|p| p.to_path_buf())
         };
-        self.create_terminal_shell_internal(working_directory, true, cx)
+        self.create_terminal_shell_internal(working_directory, true, extra_env, cx)
     }
 
     /// Internal method for creating terminal shells.
@@ -319,6 +321,7 @@ impl Project {
         &mut self,
         cwd: Option<PathBuf>,
         force_local: bool,
+        extra_env: HashMap<String, String>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
         let path = cwd.map(|p| Arc::from(&*p));
@@ -380,8 +383,8 @@ impl Project {
         let lang_registry = self.languages.clone();
         cx.spawn(async move |project, cx| {
             let shell_kind = ShellKind::new(&shell, path_style.is_windows());
-            let mut env = env_task.await.unwrap_or_default();
-            env.extend(settings.env);
+            let env = merge_terminal_env(env_task.await.unwrap_or_default(), settings.env);
+            let env = merge_terminal_env(env, extra_env);
 
             let activation_script = maybe!(async {
                 for toolchain in toolchains {
@@ -462,11 +465,12 @@ impl Project {
         terminal: &Entity<Terminal>,
         cx: &mut Context<'_, Project>,
         cwd: Option<PathBuf>,
+        extra_env: HashMap<String, String>,
     ) -> Task<Result<Entity<Terminal>>> {
         // We cannot clone the task's terminal, as it will effectively re-spawn the task, which might not be desirable.
         // For now, create a new shell instead.
         if terminal.read(cx).task().is_some() {
-            return self.create_terminal_shell(cwd, cx);
+            return self.create_terminal_shell(cwd, extra_env, cx);
         }
         let local_path = if self.is_via_remote_server() {
             None
@@ -474,7 +478,7 @@ impl Project {
             cwd
         };
 
-        let builder = terminal.read(cx).clone_builder(cx, local_path);
+        let builder = terminal.read(cx).clone_builder(cx, local_path, extra_env);
         cx.spawn(async |project, cx| {
             let terminal = builder.await?;
             project.update(cx, |project, cx| {
@@ -700,6 +704,14 @@ fn quote_prepared_task_arg_for_activation<'a>(
     shell_kind.try_quote(arg)
 }
 
+fn merge_terminal_env(
+    mut base: HashMap<String, String>,
+    extra: HashMap<String, String>,
+) -> HashMap<String, String> {
+    base.extend(extra);
+    base
+}
+
 fn quote_cmd_command_arg_for_outer_shell(arg: &str, shell_kind: ShellKind) -> Option<String> {
     match shell_kind {
         ShellKind::PowerShell | ShellKind::Pwsh => Some(format!("'{}'", arg.replace('\'', "''"))),
@@ -719,6 +731,22 @@ fn quote_cmd_command_arg_for_outer_shell(arg: &str, shell_kind: ShellKind) -> Op
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn extra_terminal_env_overrides_base_values() {
+        let base = HashMap::from_iter([
+            ("KEEP".into(), "yes".into()),
+            ("ZED_TERMINAL_CONTROL_WORKSPACE".into(), "stale".into()),
+        ]);
+        let extra =
+            HashMap::from_iter([("ZED_TERMINAL_CONTROL_WORKSPACE".into(), "panel-a".into())]);
+        let merged = merge_terminal_env(base, extra);
+        assert_eq!(merged.get("KEEP"), Some(&"yes".into()));
+        assert_eq!(
+            merged.get("ZED_TERMINAL_CONTROL_WORKSPACE"),
+            Some(&"panel-a".into()),
+        );
+    }
 
     fn prepared_cmd_task(command_arg: &str) -> SpawnInTerminal {
         SpawnInTerminal {

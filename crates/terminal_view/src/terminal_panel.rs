@@ -489,6 +489,7 @@ impl TerminalPanel {
         } else {
             false
         };
+        let extra_env = self.terminal_control_env();
         cx.spawn_in(window, async move |panel, cx| {
             let terminal = project
                 .update(cx, |project, cx| match terminal_view {
@@ -496,8 +497,9 @@ impl TerminalPanel {
                         &view.read(cx).terminal.clone(),
                         cx,
                         working_directory,
+                        extra_env.clone(),
                     ),
-                    None => project.create_terminal_shell(working_directory, cx),
+                    None => project.create_terminal_shell(working_directory, extra_env, cx),
                 })
                 .await
                 .log_err()?;
@@ -569,7 +571,6 @@ impl TerminalPanel {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn apply_terminal_control(&self, env: &mut HashMap<String, String>) {
         env.extend(self.terminal_control_env());
     }
@@ -604,7 +605,8 @@ impl TerminalPanel {
             task.shell.clone()
         };
 
-        let task = prepare_task_for_spawn(task, &shell, is_windows);
+        let mut task = prepare_task_for_spawn(task, &shell, is_windows);
+        self.apply_terminal_control(&mut task.env);
 
         if task.allow_concurrent_runs && task.use_new_terminal {
             return self.spawn_in_new_terminal(task, window, cx);
@@ -694,11 +696,15 @@ impl TerminalPanel {
         if center_pane_has_focus && active_center_item_is_terminal {
             let working_directory = default_working_directory(workspace, cx);
             let local = action.local;
+            let extra_env = workspace
+                .panel::<Self>(cx)
+                .map(|panel| panel.read(cx).terminal_control_env())
+                .unwrap_or_default();
             Self::add_center_terminal(workspace, window, cx, move |project, cx| {
                 if local {
-                    project.create_local_terminal(cx)
+                    project.create_local_terminal(extra_env, cx)
                 } else {
-                    project.create_terminal_shell(working_directory, cx)
+                    project.create_terminal_shell(working_directory, extra_env, cx)
                 }
             })
             .detach_and_log_err(cx);
@@ -912,13 +918,20 @@ impl TerminalPanel {
                 terminal_panel.active_pane.clone()
             })?;
             let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
+            let extra_env = terminal_panel.update(cx, |terminal_panel, _| {
+                terminal_panel.terminal_control_env()
+            })?;
             let terminal = if force_local {
                 project
-                    .update(cx, |project, cx| project.create_local_terminal(cx))
+                    .update(cx, |project, cx| {
+                        project.create_local_terminal(extra_env, cx)
+                    })
                     .await
             } else {
                 project
-                    .update(cx, |project, cx| project.create_terminal_shell(cwd, cx))
+                    .update(cx, |project, cx| {
+                        project.create_terminal_shell(cwd, extra_env, cx)
+                    })
                     .await
             };
 
@@ -1771,6 +1784,40 @@ mod tests {
     use workspace::MultiWorkspace;
 
     #[test]
+    fn prepare_task_for_spawn_keeps_existing_env_when_panel_extends() {
+        let input = SpawnInTerminal {
+            env: HashMap::from_iter([
+                ("KEEP".into(), "yes".into()),
+                ("ZED_TERMINAL_CONTROL_WORKSPACE".into(), "stale".into()),
+            ]),
+            ..SpawnInTerminal::default()
+        };
+        let mut task = prepare_task_for_spawn(&input, &Shell::System, false);
+        let panel_env = HashMap::from_iter([
+            (
+                terminal_launcher::TERMINAL_CONTROL_SOCKET_ENV.to_string(),
+                "/tmp/zed-control.sock".into(),
+            ),
+            (
+                terminal_launcher::TERMINAL_CONTROL_WORKSPACE_ENV.to_string(),
+                "panel-a".into(),
+            ),
+        ]);
+        task.env.extend(panel_env);
+
+        assert_eq!(task.env.get("KEEP"), Some(&"yes".into()));
+        assert_eq!(
+            task.env
+                .get(terminal_launcher::TERMINAL_CONTROL_WORKSPACE_ENV),
+            Some(&"panel-a".into()),
+        );
+        assert_eq!(
+            task.env.get(terminal_launcher::TERMINAL_CONTROL_SOCKET_ENV),
+            Some(&"/tmp/zed-control.sock".into()),
+        );
+    }
+
+    #[test]
     fn test_prepare_empty_task() {
         let input = SpawnInTerminal::default();
         let shell = Shell::System;
@@ -2090,7 +2137,7 @@ mod tests {
             .update(cx, |multi_workspace, window, cx| {
                 multi_workspace.workspace().update(cx, |workspace, cx| {
                     TerminalPanel::add_center_terminal(workspace, window, cx, |project, cx| {
-                        project.create_terminal_shell(None, cx)
+                        project.create_terminal_shell(None, HashMap::default(), cx)
                     })
                 })
             })
@@ -2259,7 +2306,7 @@ mod tests {
             .update(cx, |multi_workspace, window, cx| {
                 multi_workspace.workspace().update(cx, |workspace, cx| {
                     TerminalPanel::add_center_terminal(workspace, window, cx, |project, cx| {
-                        project.create_terminal_shell(None, cx)
+                        project.create_terminal_shell(None, HashMap::default(), cx)
                     })
                 })
             })
@@ -2349,7 +2396,7 @@ mod tests {
             .update(cx, |multi_workspace, window, cx| {
                 multi_workspace.workspace().update(cx, |workspace, cx| {
                     TerminalPanel::add_center_terminal(workspace, window, cx, |project, cx| {
-                        project.create_terminal_shell(None, cx)
+                        project.create_terminal_shell(None, HashMap::default(), cx)
                     })
                 })
             })

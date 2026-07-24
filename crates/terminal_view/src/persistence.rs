@@ -1,6 +1,6 @@
 use anyhow::Result;
 use async_recursion::async_recursion;
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use futures::future::join_all;
 use gpui::{AppContext as _, AsyncWindowContext, Axis, Entity, Task, WeakEntity};
 use project::Project;
@@ -15,8 +15,7 @@ use db::{
     sqlez_macros::sql,
 };
 use workspace::{
-    ItemHandle, ItemId, Member, Pane, PaneAxis, PaneGroup, SerializableItem as _, Workspace,
-    WorkspaceDb, WorkspaceId,
+    ItemHandle, ItemId, Member, Pane, PaneAxis, PaneGroup, Workspace, WorkspaceDb, WorkspaceId,
 };
 
 use crate::{
@@ -101,11 +100,14 @@ pub(crate) fn deserialize_terminal_panel(
         })?;
         match &serialized_panel.items {
             SerializedItems::NoSplits(item_ids) => {
+                let extra_env =
+                    terminal_panel.read_with(cx, |panel, _| panel.terminal_control_env());
                 let items = deserialize_terminal_views(
                     database_id,
                     project,
                     workspace,
                     item_ids.as_slice(),
+                    extra_env,
                     cx,
                 )
                 .await;
@@ -221,15 +223,18 @@ async fn deserialize_pane_group(
                 .log_err()?;
             let active_item = serialized_pane.active_item;
             let pinned_count = serialized_pane.pinned_count;
+            let extra_env = panel.read_with(cx, |panel, _| panel.terminal_control_env());
             let new_items = deserialize_terminal_views(
                 workspace_id,
                 project.clone(),
                 workspace.clone(),
                 serialized_pane.children.as_slice(),
+                extra_env,
                 cx,
             );
             cx.spawn({
                 let pane = pane.downgrade();
+                let panel = panel.clone();
                 async move |cx| {
                     let new_items = new_items.await;
 
@@ -244,9 +249,10 @@ async fn deserialize_pane_group(
                             .update(cx, |workspace, cx| default_working_directory(workspace, cx))
                             .ok()
                             .flatten();
+                        let extra_env = panel.update(cx, |panel, _| panel.terminal_control_env());
                         let terminal = project
                             .update(cx, |project, cx| {
-                                project.create_terminal_shell(working_directory, cx)
+                                project.create_terminal_shell(working_directory, extra_env, cx)
                             })
                             .await
                             .log_err();
@@ -281,15 +287,18 @@ fn deserialize_terminal_views(
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     item_ids: &[u64],
+    extra_env: HashMap<String, String>,
     cx: &mut AsyncWindowContext,
 ) -> impl Future<Output = Vec<Entity<TerminalView>>> + use<> {
     let deserialized_items = join_all(item_ids.iter().filter_map(|item_id| {
+        let extra_env = extra_env.clone();
         cx.update(|window, cx| {
-            TerminalView::deserialize(
+            TerminalView::deserialize_with_env(
                 project.clone(),
                 workspace.clone(),
                 workspace_id,
                 *item_id,
+                extra_env,
                 window,
                 cx,
             )

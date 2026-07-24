@@ -5,6 +5,7 @@ pub mod terminal_panel;
 mod terminal_path_like_target;
 pub mod terminal_scrollbar;
 
+use collections::HashMap;
 use editor::{
     Editor, EditorSettings, actions::SelectAll, blink_manager::BlinkManager,
     ui_scrollbar_settings_from_raw,
@@ -222,11 +223,15 @@ impl TerminalView {
     ) {
         let local = action.local;
         let working_directory = default_working_directory(workspace, cx);
+        let extra_env = workspace
+            .panel::<TerminalPanel>(cx)
+            .map(|panel| panel.read(cx).terminal_control_env())
+            .unwrap_or_default();
         TerminalPanel::add_center_terminal(workspace, window, cx, move |project, cx| {
             if local {
-                project.create_local_terminal(cx)
+                project.create_local_terminal(extra_env, cx)
             } else {
-                project.create_terminal_shell(working_directory, cx)
+                project.create_terminal_shell(working_directory, extra_env, cx)
             }
         })
         .detach_and_log_err(cx);
@@ -1747,11 +1752,17 @@ impl Item for TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Option<Entity<Self>>> {
+        let extra_env = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx))
+            .map(|panel| panel.read(cx).terminal_control_env())
+            .unwrap_or_default();
         let Ok(terminal) = self.project.update(cx, |project, cx| {
             let cwd = project
                 .active_project_directory(cx)
                 .map(|it| it.to_path_buf());
-            project.clone_terminal(self.terminal(), cx, cwd)
+            project.clone_terminal(self.terminal(), cx, cwd, extra_env)
         }) else {
             return Task::ready(None);
         };
@@ -1902,6 +1913,33 @@ impl SerializableItem for TerminalView {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<anyhow::Result<Entity<Self>>> {
+        let extra_env = workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx))
+            .map(|panel| panel.read(cx).terminal_control_env())
+            .unwrap_or_default();
+        Self::deserialize_with_env(
+            project,
+            workspace,
+            workspace_id,
+            item_id,
+            extra_env,
+            window,
+            cx,
+        )
+    }
+}
+
+impl TerminalView {
+    pub(crate) fn deserialize_with_env(
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        workspace_id: WorkspaceId,
+        item_id: workspace::ItemId,
+        extra_env: HashMap<String, String>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Entity<Self>>> {
         window.spawn(cx, async move |cx| {
             let (cwd, custom_title) = cx
                 .update(|_window, cx| {
@@ -1931,7 +1969,9 @@ impl SerializableItem for TerminalView {
                 .unwrap_or((None, None));
 
             let terminal = project
-                .update(cx, |project, cx| project.create_terminal_shell(cwd, cx))
+                .update(cx, |project, cx| {
+                    project.create_terminal_shell(cwd, extra_env, cx)
+                })
                 .await?;
             cx.update(|window, cx| {
                 cx.new(|cx| {
@@ -2894,7 +2934,9 @@ mod tests {
         let (project, workspace) = init_test(cx).await;
 
         let terminal = project
-            .update(cx, |project, cx| project.create_terminal_shell(None, cx))
+            .update(cx, |project, cx| {
+                project.create_terminal_shell(None, HashMap::default(), cx)
+            })
             .await
             .unwrap();
 
@@ -2924,7 +2966,9 @@ mod tests {
         let (project, workspace) = init_test(cx).await;
 
         let terminal = project
-            .update(cx, |project, cx| project.create_terminal_shell(None, cx))
+            .update(cx, |project, cx| {
+                project.create_terminal_shell(None, HashMap::default(), cx)
+            })
             .await
             .unwrap();
 
@@ -2955,7 +2999,9 @@ mod tests {
         let (project, workspace) = init_test(cx).await;
 
         let terminal = project
-            .update(cx, |project, cx| project.create_terminal_shell(None, cx))
+            .update(cx, |project, cx| {
+                project.create_terminal_shell(None, HashMap::default(), cx)
+            })
             .await
             .unwrap();
 
@@ -2992,7 +3038,9 @@ mod tests {
         let (project, workspace) = init_test(cx).await;
 
         let terminal = project
-            .update(cx, |project, cx| project.create_terminal_shell(None, cx))
+            .update(cx, |project, cx| {
+                project.create_terminal_shell(None, HashMap::default(), cx)
+            })
             .await
             .unwrap();
 
@@ -3024,7 +3072,9 @@ mod tests {
         let (project, workspace) = init_test(cx).await;
 
         let terminal = project
-            .update(cx, |project, cx| project.create_terminal_shell(None, cx))
+            .update(cx, |project, cx| {
+                project.create_terminal_shell(None, HashMap::default(), cx)
+            })
             .await
             .unwrap();
 
@@ -3137,7 +3187,9 @@ mod tests {
         let (project, workspace) = init_test(cx).await;
 
         let terminal = project
-            .update(cx, |project, cx| project.create_terminal_shell(None, cx))
+            .update(cx, |project, cx| {
+                project.create_terminal_shell(None, HashMap::default(), cx)
+            })
             .await
             .unwrap();
 

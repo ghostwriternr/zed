@@ -2040,7 +2040,7 @@ impl AgentPanel {
         let terminal_working_directory = working_directory.clone();
         let init_command = Self::terminal_init_command(run_init_command, cx);
         let terminal_task = self.project.update(cx, |project, cx| {
-            project.create_terminal_shell(working_directory, cx)
+            project.create_terminal_shell(working_directory, HashMap::default(), cx)
         });
         let workspace = self.workspace.clone();
         let workspace_id = self.workspace_id;
