@@ -10,6 +10,7 @@ use editor::{
     Editor, EditorSettings, actions::SelectAll, blink_manager::BlinkManager,
     ui_scrollbar_settings_from_raw,
 };
+use futures::channel::oneshot;
 use gpui::{
     Action, AnyElement, App, ClipboardEntry, DismissEvent, Entity, EventEmitter, ExternalPaths,
     FocusHandle, Focusable, Font, KeyContext, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
@@ -1913,20 +1914,13 @@ impl SerializableItem for TerminalView {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<anyhow::Result<Entity<Self>>> {
-        let extra_env = workspace
-            .upgrade()
-            .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx))
-            .map(|panel| panel.read(cx).terminal_control_env())
-            .unwrap_or_default();
-        Self::deserialize_with_env(
-            project,
-            workspace,
-            workspace_id,
-            item_id,
-            extra_env,
-            window,
-            cx,
-        )
+        // Center-item restore can race panel load. Resolve launcher env after the
+        // workspace terminal panel is available so shells never spawn with empty env.
+        window.spawn(cx, async move |cx| {
+            let extra_env = terminal_control_env_for_workspace(&workspace, cx).await;
+            deserialize_terminal_view(project, workspace, workspace_id, item_id, extra_env, cx)
+                .await
+        })
     }
 }
 
@@ -1941,56 +1935,127 @@ impl TerminalView {
         cx: &mut App,
     ) -> Task<anyhow::Result<Entity<Self>>> {
         window.spawn(cx, async move |cx| {
-            let (cwd, custom_title) = cx
-                .update(|_window, cx| {
-                    let db = TerminalDb::global(cx);
-                    let from_db = db
-                        .get_working_directory(item_id, workspace_id)
-                        .log_err()
-                        .flatten();
-                    let cwd = if from_db
-                        .as_ref()
-                        .is_some_and(|from_db| !from_db.as_os_str().is_empty())
-                    {
-                        from_db
-                    } else {
-                        workspace
-                            .upgrade()
-                            .and_then(|workspace| default_working_directory(workspace.read(cx), cx))
-                    };
-                    let custom_title = db
-                        .get_custom_title(item_id, workspace_id)
-                        .log_err()
-                        .flatten()
-                        .filter(|title| !title.trim().is_empty());
-                    (cwd, custom_title)
-                })
-                .ok()
-                .unwrap_or((None, None));
-
-            let terminal = project
-                .update(cx, |project, cx| {
-                    project.create_terminal_shell(cwd, extra_env, cx)
-                })
-                .await?;
-            cx.update(|window, cx| {
-                cx.new(|cx| {
-                    let mut view = TerminalView::new(
-                        terminal,
-                        workspace,
-                        Some(workspace_id),
-                        project.downgrade(),
-                        window,
-                        cx,
-                    );
-                    if custom_title.is_some() {
-                        view.custom_title = custom_title;
-                    }
-                    view
-                })
-            })
+            deserialize_terminal_view(project, workspace, workspace_id, item_id, extra_env, cx)
+                .await
         })
     }
+}
+
+async fn deserialize_terminal_view(
+    project: Entity<Project>,
+    workspace: WeakEntity<Workspace>,
+    workspace_id: WorkspaceId,
+    item_id: workspace::ItemId,
+    extra_env: HashMap<String, String>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> anyhow::Result<Entity<TerminalView>> {
+    let (cwd, custom_title) = cx
+        .update(|_window, cx| {
+            let db = TerminalDb::global(cx);
+            let from_db = db
+                .get_working_directory(item_id, workspace_id)
+                .log_err()
+                .flatten();
+            let cwd = if from_db
+                .as_ref()
+                .is_some_and(|from_db| !from_db.as_os_str().is_empty())
+            {
+                from_db
+            } else {
+                workspace
+                    .upgrade()
+                    .and_then(|workspace| default_working_directory(workspace.read(cx), cx))
+            };
+            let custom_title = db
+                .get_custom_title(item_id, workspace_id)
+                .log_err()
+                .flatten()
+                .filter(|title| !title.trim().is_empty());
+            (cwd, custom_title)
+        })
+        .ok()
+        .unwrap_or((None, None));
+
+    let terminal = project
+        .update(cx, |project, cx| {
+            project.create_terminal_shell(cwd, extra_env, cx)
+        })
+        .await?;
+    cx.update(|window, cx| {
+        cx.new(|cx| {
+            let mut view = TerminalView::new(
+                terminal,
+                workspace,
+                Some(workspace_id),
+                project.downgrade(),
+                window,
+                cx,
+            );
+            if custom_title.is_some() {
+                view.custom_title = custom_title;
+            }
+            view
+        })
+    })
+}
+
+pub(crate) async fn terminal_control_env_for_workspace(
+    workspace: &WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> HashMap<String, String> {
+    if let Some(env) = workspace.upgrade().and_then(|workspace| {
+        cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .panel::<TerminalPanel>(cx)
+                .map(|panel| panel.read(cx).terminal_control_env())
+        })
+        .ok()
+        .flatten()
+    }) {
+        return env;
+    }
+
+    let Some(workspace_entity) = workspace.upgrade() else {
+        return HashMap::default();
+    };
+
+    let (tx, rx) = oneshot::channel();
+    let mut tx = Some(tx);
+    let subscription = cx.subscribe(&workspace_entity, move |workspace, event, cx| {
+        if !matches!(event, workspace::Event::PanelAdded(_)) {
+            return;
+        }
+        let Some(env) = workspace
+            .read(cx)
+            .panel::<TerminalPanel>(cx)
+            .map(|panel| panel.read(cx).terminal_control_env())
+        else {
+            return;
+        };
+        if let Some(tx) = tx.take() {
+            let _ = tx.send(env);
+        }
+    });
+
+    // Panel may have been added between the initial lookup and subscribe.
+    if let Some(env) = cx
+        .update(|_, cx| {
+            workspace_entity
+                .read(cx)
+                .panel::<TerminalPanel>(cx)
+                .map(|panel| panel.read(cx).terminal_control_env())
+        })
+        .ok()
+        .flatten()
+    {
+        drop(subscription);
+        return env;
+    }
+
+    let env = rx.await.unwrap_or_default();
+    drop(subscription);
+    env
 }
 
 impl SearchableItem for TerminalView {
@@ -2923,6 +2988,63 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn deserialize_waits_for_terminal_panel_env(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            crate::init(cx);
+        });
+        let (_project, workspace, window) = init_test_with_window(cx).await;
+
+        // No terminal panel yet: resolving env must wait until one is added.
+        let workspace_weak = workspace.downgrade();
+        let env_task = window
+            .update(cx, |_, window, cx| {
+                window.spawn(cx, async move |cx| {
+                    super::terminal_control_env_for_workspace(&workspace_weak, cx).await
+                })
+            })
+            .unwrap();
+
+        // Yield so the waiter is subscribed before the panel is added.
+        cx.executor().run_until_parked();
+
+        let panel = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                    workspace.add_panel(panel.clone(), window, cx);
+                    panel
+                })
+            })
+            .unwrap();
+
+        let expected = panel.read_with(cx, |panel, _| panel.terminal_control_env());
+        assert!(
+            expected.contains_key(terminal_launcher::TERMINAL_CONTROL_SOCKET_ENV),
+            "panel should advertise launcher socket env"
+        );
+        assert!(
+            expected.contains_key(terminal_launcher::TERMINAL_CONTROL_WORKSPACE_ENV),
+            "panel should advertise launcher workspace env"
+        );
+
+        let resolved = env_task.await;
+        assert_eq!(resolved, expected);
+
+        // Immediate path: panel already present.
+        let workspace_weak = workspace.downgrade();
+        let immediate = window
+            .update(cx, |_, window, cx| {
+                window.spawn(cx, async move |cx| {
+                    super::terminal_control_env_for_workspace(&workspace_weak, cx).await
+                })
+            })
+            .unwrap()
+            .await;
+        assert_eq!(immediate, expected);
     }
 
     // Terminal rename tests

@@ -1784,6 +1784,84 @@ mod tests {
     use workspace::MultiWorkspace;
 
     #[test]
+    fn terminal_control_context_env_overrides_stale_workspace_token() {
+        let context = terminal_launcher::TerminalControlContext {
+            socket_path: PathBuf::from("/tmp/zed-control.sock"),
+            workspace_token: "panel-a".into(),
+        };
+        let mut env = HashMap::from_iter([
+            ("KEEP".into(), "yes".into()),
+            (
+                terminal_launcher::TERMINAL_CONTROL_WORKSPACE_ENV.to_string(),
+                "stale".into(),
+            ),
+        ]);
+        // Same merge TerminalPanel::apply_terminal_control performs.
+        env.extend(context.env());
+
+        assert_eq!(env.get("KEEP"), Some(&"yes".into()));
+        assert_eq!(
+            env.get(terminal_launcher::TERMINAL_CONTROL_WORKSPACE_ENV),
+            Some(&"panel-a".into()),
+        );
+        assert_eq!(
+            env.get(terminal_launcher::TERMINAL_CONTROL_SOCKET_ENV),
+            Some(&"/tmp/zed-control.sock".into()),
+        );
+    }
+
+    #[gpui::test]
+    async fn spawn_task_applies_panel_terminal_control_env(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let terminal_panel = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                    workspace.add_panel(panel.clone(), window, cx);
+                    panel
+                })
+            })
+            .unwrap();
+
+        let (token, socket) = terminal_panel.read_with(cx, |panel, _| {
+            let env = panel.terminal_control_env();
+            (
+                env.get(terminal_launcher::TERMINAL_CONTROL_WORKSPACE_ENV)
+                    .cloned(),
+                env.get(terminal_launcher::TERMINAL_CONTROL_SOCKET_ENV)
+                    .cloned(),
+            )
+        });
+        assert!(token.is_some());
+        assert!(socket.is_some());
+
+        let mut task_env = HashMap::from_iter([
+            ("KEEP".into(), "yes".into()),
+            (
+                terminal_launcher::TERMINAL_CONTROL_WORKSPACE_ENV.to_string(),
+                "stale".into(),
+            ),
+        ]);
+        terminal_panel.update(cx, |panel, _| {
+            panel.apply_terminal_control(&mut task_env);
+        });
+
+        assert_eq!(task_env.get("KEEP"), Some(&"yes".into()));
+        assert_eq!(
+            task_env.get(terminal_launcher::TERMINAL_CONTROL_WORKSPACE_ENV),
+            token.as_ref(),
+        );
+        assert_eq!(
+            task_env.get(terminal_launcher::TERMINAL_CONTROL_SOCKET_ENV),
+            socket.as_ref(),
+        );
+    }
+
+    #[test]
     fn prepare_task_for_spawn_keeps_existing_env_when_panel_extends() {
         let input = SpawnInTerminal {
             env: HashMap::from_iter([
@@ -1793,17 +1871,12 @@ mod tests {
             ..SpawnInTerminal::default()
         };
         let mut task = prepare_task_for_spawn(&input, &Shell::System, false);
-        let panel_env = HashMap::from_iter([
-            (
-                terminal_launcher::TERMINAL_CONTROL_SOCKET_ENV.to_string(),
-                "/tmp/zed-control.sock".into(),
-            ),
-            (
-                terminal_launcher::TERMINAL_CONTROL_WORKSPACE_ENV.to_string(),
-                "panel-a".into(),
-            ),
-        ]);
-        task.env.extend(panel_env);
+        let context = terminal_launcher::TerminalControlContext {
+            socket_path: PathBuf::from("/tmp/zed-control.sock"),
+            workspace_token: "panel-a".into(),
+        };
+        // Mirror TerminalPanel::apply_terminal_control.
+        task.env.extend(context.env());
 
         assert_eq!(task.env.get("KEEP"), Some(&"yes".into()));
         assert_eq!(

@@ -24,6 +24,7 @@ use crate::terminal_panel::TerminalPanel;
 pub const TERMINAL_CONTROL_SOCKET_ENV: &str = "ZED_TERMINAL_CONTROL_SOCKET";
 pub const TERMINAL_CONTROL_WORKSPACE_ENV: &str = "ZED_TERMINAL_CONTROL_WORKSPACE";
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_ERROR_BYTES: usize = 4 * 1024;
 
 pub fn init(cx: &mut App) {
     TerminalLauncher::init_global(cx);
@@ -113,8 +114,16 @@ impl TerminalLauncher {
         let server_task = cx.spawn({
             let registry = registry.clone();
             async move |cx| {
-                while let Ok((stream, _)) = listener.accept().await {
-                    Self::serve_connection(stream, registry.clone(), cx);
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _)) => {
+                            Self::serve_connection(stream, registry.clone(), cx);
+                        }
+                        Err(error) => {
+                            log::error!("terminal launcher accept loop failed: {error}");
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -160,6 +169,12 @@ impl TerminalLauncher {
                     Ok(None) => break,
                     Err(error) => {
                         log::debug!("failed to read terminal launcher request: {error}");
+                        let response = error_response_line(&error.to_string());
+                        if let Err(write_error) = write.write_all(response.as_bytes()).await {
+                            log::debug!(
+                                "failed to write terminal launcher error response: {write_error}"
+                            );
+                        }
                         break;
                     }
                 };
@@ -167,9 +182,7 @@ impl TerminalLauncher {
                 let response = cx.update(|cx| registry.borrow().handle_json_line(&line, cx));
                 let response = match response.await {
                     Ok(response) => response,
-                    Err(error) => {
-                        format!("{}\n", serde_json::json!({ "error": error.to_string() }))
-                    }
+                    Err(error) => error_response_line(&error.to_string()),
                 };
                 if let Err(error) = write.write_all(response.as_bytes()).await {
                     log::debug!("failed to write terminal launcher response: {error}");
@@ -178,6 +191,11 @@ impl TerminalLauncher {
             }
         })
         .detach();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_workspace(&self, token: &str) -> bool {
+        self.registry.borrow().contains(token)
     }
 }
 
@@ -350,8 +368,7 @@ struct RawLaunchRequest {
     params: serde_json::Value,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TerminalLauncherResponse {
     Created { terminal_id: u64 },
 }
@@ -434,6 +451,14 @@ pub fn success_response(id: u64, response: TerminalLauncherResponse) -> Terminal
         }
     };
     TerminalLauncherSuccess { id, result }
+}
+
+fn error_response_line(message: &str) -> String {
+    let mut message = message.to_string();
+    if message.len() > MAX_ERROR_BYTES {
+        message.truncate(MAX_ERROR_BYTES);
+    }
+    format!("{}\n", serde_json::json!({ "error": message }))
 }
 
 #[cfg(test)]
@@ -721,5 +746,166 @@ mod tests {
                 0o700,
             );
         }
+    }
+
+    #[test]
+    fn request_to_task_maps_create_params() {
+        let request = parse_request(
+            r#"{"id":9,"workspace":"workspace-a","method":"terminal.create","params":{"command":"tmux","args":["attach","-t","pi"],"cwd":"/tmp/work","env":{"FOO":"bar"},"label":"Pi live","closeOnExit":true}}"#,
+        )
+        .unwrap();
+        let task = request_to_task(request);
+        assert_eq!(task.command.as_deref(), Some("tmux"));
+        assert_eq!(task.args, vec!["attach", "-t", "pi"]);
+        assert_eq!(task.cwd.as_deref(), Some(Path::new("/tmp/work")));
+        assert_eq!(task.env.get("FOO"), Some(&"bar".into()));
+        assert_eq!(task.label, "Pi live");
+        assert_eq!(task.full_label, "Pi live");
+        assert!(task.use_new_terminal);
+        assert!(task.allow_concurrent_runs);
+        assert_eq!(task.reveal, RevealStrategy::Always);
+        assert_eq!(task.reveal_target, RevealTarget::Dock);
+        assert_eq!(task.hide, HideStrategy::Always);
+
+        let request = parse_request(
+            r#"{"id":10,"workspace":"workspace-a","method":"terminal.create","params":{"command":"echo","args":["hi"]}}"#,
+        )
+        .unwrap();
+        let task = request_to_task(request);
+        assert_eq!(task.label, "echo hi");
+        assert_eq!(task.hide, HideStrategy::Never);
+
+        let request = parse_request(
+            r#"{"id":11,"workspace":"workspace-a","method":"terminal.create","params":{"command":"echo"}}"#,
+        )
+        .unwrap();
+        let task = request_to_task(request);
+        assert_eq!(task.label, "echo");
+        assert_eq!(task.command_label, "echo");
+    }
+
+    #[test]
+    fn error_response_line_is_bounded_json() {
+        let response = error_response_line("boom");
+        assert!(response.ends_with('\n'));
+        let value: serde_json::Value = serde_json::from_str(response.trim_end()).unwrap();
+        assert_eq!(value["error"], "boom");
+
+        let oversized = "x".repeat(MAX_ERROR_BYTES + 32);
+        let response = error_response_line(&oversized);
+        let value: serde_json::Value = serde_json::from_str(response.trim_end()).unwrap();
+        let error = value["error"].as_str().unwrap();
+        assert_eq!(error.len(), MAX_ERROR_BYTES);
+    }
+
+    #[gpui::test]
+    async fn socket_returns_json_error_for_oversized_request(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let server = cx
+            .update(|cx| TerminalLauncher::bind(TerminalLauncherRegistry::default(), cx))
+            .expect("terminal launcher socket should bind");
+        let socket_path = server.socket_path().to_path_buf();
+
+        let response = cx
+            .update(|cx| {
+                cx.spawn(async move |_| {
+                    let mut stream = UnixStream::connect(socket_path).await?;
+                    let mut payload = vec![b'a'; MAX_REQUEST_BYTES + 8];
+                    payload.push(b'\n');
+                    stream.write_all(&payload).await?;
+                    let mut response = String::new();
+                    BufReader::new(stream).read_line(&mut response).await?;
+                    anyhow::Ok(response)
+                })
+            })
+            .await
+            .expect("socket should return a protocol error line");
+
+        let response: serde_json::Value =
+            serde_json::from_str(response.trim_end()).expect("response should be valid JSON");
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("maximum size")),
+            "unexpected response: {response}"
+        );
+    }
+
+    #[gpui::test]
+    async fn socket_returns_json_error_for_invalid_utf8(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let server = cx
+            .update(|cx| TerminalLauncher::bind(TerminalLauncherRegistry::default(), cx))
+            .expect("terminal launcher socket should bind");
+        let socket_path = server.socket_path().to_path_buf();
+
+        let response = cx
+            .update(|cx| {
+                cx.spawn(async move |_| {
+                    let mut stream = UnixStream::connect(socket_path).await?;
+                    stream.write_all(b"\xff\n").await?;
+                    let mut response = String::new();
+                    BufReader::new(stream).read_line(&mut response).await?;
+                    anyhow::Ok(response)
+                })
+            })
+            .await
+            .expect("socket should return a protocol error line");
+
+        let response: serde_json::Value =
+            serde_json::from_str(response.trim_end()).expect("response should be valid JSON");
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("UTF-8")),
+            "unexpected response: {response}"
+        );
+    }
+
+    #[gpui::test]
+    async fn panel_release_unregisters_from_global_registry(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let token = terminal_panel.read_with(cx, |panel, _| {
+            panel.terminal_control_workspace_token.clone()
+        });
+
+        let registered = cx.update(|cx| {
+            TerminalLauncher::global(cx)
+                .expect("terminal launcher should be global")
+                .read(cx)
+                .contains_workspace(&token)
+        });
+        assert!(
+            registered,
+            "panel construction should register the workspace token"
+        );
+
+        window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.remove_panel(&terminal_panel, window, cx);
+                });
+            })
+            .expect("panel should be removable");
+        drop(terminal_panel);
+        cx.run_until_parked();
+
+        let still_registered = cx.update(|cx| {
+            TerminalLauncher::global(cx)
+                .expect("terminal launcher should be global")
+                .read(cx)
+                .contains_workspace(&token)
+        });
+        assert!(
+            !still_registered,
+            "panel release should unregister the workspace token from the global registry"
+        );
     }
 }
