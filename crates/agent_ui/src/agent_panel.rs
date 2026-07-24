@@ -2039,14 +2039,17 @@ impl AgentPanel {
     ) {
         let terminal_working_directory = working_directory.clone();
         let init_command = Self::terminal_init_command(run_init_command, cx);
-        let terminal_task = self.project.update(cx, |project, cx| {
-            project.create_terminal_shell(working_directory, HashMap::default(), cx)
-        });
+        let terminal_project = self.project.clone();
         let workspace = self.workspace.clone();
         let workspace_id = self.workspace_id;
         let project = self.project.downgrade();
 
         cx.spawn_in(window, async move |this, cx| {
+            let terminal_control_env =
+                terminal_view::terminal_control_env_for_workspace(&workspace, cx).await;
+            let terminal_task = terminal_project.update(cx, |project, cx| {
+                project.create_terminal_shell(working_directory, terminal_control_env, cx)
+            });
             let terminal = match terminal_task.await {
                 Ok(terminal) => terminal,
                 Err(error) => {
@@ -7456,6 +7459,7 @@ mod tests {
         let (panel, mut cx) = setup_panel(cx).await;
         cx.executor().allow_parking();
         cx.update(|_, cx| {
+            terminal_view::init(cx);
             let mut settings = AgentSettings::get_global(cx).clone();
             // `init_ran_42` is the command's output, not its echoed text, so finding
             // it proves the shell executed the command rather than just echoing it.
@@ -7466,6 +7470,13 @@ mod tests {
             let mut terminal_settings = TerminalSettings::get_global(cx).clone();
             terminal_settings.shell = task::Shell::Program("/bin/sh".to_string());
             TerminalSettings::override_global(terminal_settings, cx);
+        });
+        let workspace = panel.read_with(&cx, |panel, _| panel.workspace.upgrade().unwrap());
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            if workspace.panel::<TerminalPanel>(cx).is_none() {
+                let terminal_panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                workspace.add_panel(terminal_panel, window, cx);
+            }
         });
 
         let terminal_id = TerminalId::new();
@@ -9098,6 +9109,79 @@ mod tests {
         });
 
         (panel, cx)
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_agent_terminal_waits_for_workspace_terminal_control_env(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.executor().allow_parking();
+        cx.update(|_, cx| {
+            terminal_view::init(cx);
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.terminal_init_command = Some(
+                "printf 'launcher_socket=<%s>\\nlauncher_workspace=<%s>\\n' \
+                 \"$ZED_TERMINAL_CONTROL_SOCKET\" \
+                 \"$ZED_TERMINAL_CONTROL_WORKSPACE\""
+                    .to_string(),
+            );
+            AgentSettings::override_global(settings, cx);
+
+            let mut terminal_settings = TerminalSettings::get_global(cx).clone();
+            terminal_settings.shell = task::Shell::Program("/bin/sh".to_string());
+            TerminalSettings::override_global(terminal_settings, cx);
+        });
+
+        let workspace = panel.read_with(&cx, |panel, _| panel.workspace.upgrade().unwrap());
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            if let Some(existing_panel) = workspace.panel::<TerminalPanel>(cx) {
+                workspace.remove_panel::<TerminalPanel>(&existing_panel, window, cx);
+            }
+            assert!(workspace.panel::<TerminalPanel>(cx).is_none());
+        });
+        let terminal_id = TerminalId::new();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.spawn_terminal(
+                terminal_id,
+                None,
+                None,
+                None,
+                None,
+                true,
+                true,
+                true,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        // Add the terminal panel after the agent terminal spawn starts. The
+        // spawn must wait rather than capture an empty launcher environment.
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let terminal_panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+            workspace.add_panel(terminal_panel, window, cx);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let content = panel.read_with(&cx, |panel, cx| {
+                panel
+                    .terminals
+                    .get(&terminal_id)
+                    .map(|terminal| terminal.view.read(cx).terminal().read(cx).get_content())
+                    .unwrap_or_default()
+            });
+            if content.matches("launcher_workspace=<").count() >= 2 {
+                assert!(!content.contains("launcher_socket=<>"), "{content}");
+                assert!(!content.contains("launcher_workspace=<>"), "{content}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "terminal output: {content}");
+            cx.executor().advance_clock(Duration::from_millis(10));
+        }
     }
 
     async fn setup_visible_panel(

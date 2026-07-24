@@ -1999,7 +1999,7 @@ async fn deserialize_terminal_view(
     })
 }
 
-pub(crate) async fn terminal_control_env_for_workspace(
+pub async fn terminal_control_env_for_workspace(
     workspace: &WeakEntity<Workspace>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> HashMap<String, String> {
@@ -2053,7 +2053,14 @@ pub(crate) async fn terminal_control_env_for_workspace(
         return env;
     }
 
-    let env = rx.await.unwrap_or_default();
+    // Do not pin the workspace while waiting. If panel loading fails or the
+    // workspace is released, fall back so terminal creation cannot hang.
+    drop(workspace_entity);
+    let timeout = cx.background_executor().timer(Duration::from_secs(5));
+    let env = futures::select! {
+        env = futures::FutureExt::fuse(rx) => env.unwrap_or_default(),
+        _ = futures::FutureExt::fuse(timeout) => HashMap::default(),
+    };
     drop(subscription);
     env
 }
